@@ -660,10 +660,12 @@ export default function App() {
               )}
             </div>
 
-            {/* YOUTUBE WATCH ENGINE VIEW (kept mounted so playback/sync state persists) */}
+            {/* YOUTUBE WATCH ENGINE VIEW (kept mounted with real layout so YT IFrame onReady always fires) */}
             <div
               className={`${
-                activeTab === 'youtube' ? 'flex flex-col' : 'hidden'
+                activeTab === 'youtube'
+                  ? 'flex flex-col relative z-10'
+                  : 'flex flex-col absolute inset-0 opacity-0 pointer-events-none -z-10'
               } w-full h-full`}
             >
               {/* Compact Partner & Self Strip while watching YouTube together */}
