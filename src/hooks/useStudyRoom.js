@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Peer from 'peerjs';
 
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const MAX_SLOTS = 5;
 const POMO_STUDY_SECONDS = 25 * 60;
 const POMO_BREAK_SECONDS = 5 * 60;
 
@@ -15,14 +16,8 @@ const PEER_OPTIONS = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
       {
         urls: 'turn:openrelay.metered.ca:80',
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443',
         username: 'openrelayproject',
         credential: 'openrelayproject',
       },
@@ -32,7 +27,7 @@ const PEER_OPTIONS = {
         credential: 'openrelayproject',
       },
     ],
-    iceCandidatePoolSize: 10,
+    iceCandidatePoolSize: 8,
   },
 };
 
@@ -194,11 +189,13 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
 
   const peerRef = useRef(null);
   const dataConnRef = useRef(null);
+  const pendingConnsRef = useRef(new Set());
+  const pendingIncomingCallRef = useRef(null);
   const callRef = useRef(null);
   const webcamStreamRef = useRef(null);
   const screenStreamRef = useRef(null);
   const activeStreamRef = useRef(null);
-  const retryTimerRef = useRef(null);
+  const discoveryTimerRef = useRef(null);
   const sessionSeqRef = useRef(0);
 
   const isMicOnRef = useRef(isMicOn);
@@ -280,121 +277,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       })
     );
   }, []);
-
-  const handleDataMessage = useCallback(
-    (data) => {
-      if (!data || typeof data !== 'object') return;
-
-      switch (data.type) {
-        case 'CHAT_MESSAGE': {
-          const incomingMsg = {
-            id: data.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            text: String(data.text || ''),
-            sender: 'Study Partner',
-            isSelf: false,
-            timestamp: data.timestamp || formatMessageTime(),
-            reactions: {},
-          };
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === incomingMsg.id)) return prev;
-            return [...prev, incomingMsg];
-          });
-          if (!isChatOpenRef.current) {
-            setUnreadCount((c) => c + 1);
-          }
-          break;
-        }
-
-        case 'CHAT_REACTION': {
-          if (data.messageId && data.emoji) {
-            applyChatReactionLocally(data.messageId, data.emoji, 'partner');
-          }
-          break;
-        }
-
-        case 'SCREEN_SHARE_STATUS': {
-          setRemoteScreenSharing(Boolean(data.active));
-          break;
-        }
-
-        case 'MEDIA_STATE': {
-          setRemoteMediaState({
-            micOn: data.micOn !== false,
-            camOn: data.camOn !== false,
-          });
-          break;
-        }
-
-        case 'YT_SYNC': {
-          setYtState((prev) => ({
-            videoId: data.videoId !== undefined ? data.videoId : prev.videoId,
-            action: data.action || prev.action,
-            time: typeof data.time === 'number' ? data.time : prev.time,
-            updatedAt: Date.now(),
-          }));
-          ytIncomingCallbackRef.current?.(data);
-          break;
-        }
-
-        case 'POMO_SYNC': {
-          if (data.mode === 'study' || data.mode === 'break') setPomoMode(data.mode);
-          if (data.state === 'running' || data.state === 'paused') setPomoState(data.state);
-          if (typeof data.timeRemaining === 'number' && data.timeRemaining >= 0) {
-            setPomoTimeRemaining(Math.floor(data.timeRemaining));
-          }
-          break;
-        }
-
-        case 'SYNC_SNAPSHOT_REQUEST': {
-          sendData({
-            type: 'SYNC_SNAPSHOT',
-            screenSharing: isScreenSharingRef.current,
-            mediaState: {
-              micOn: isMicOnRef.current,
-              camOn: isCameraOnRef.current,
-            },
-            pomo: pomoRef.current,
-            yt: ytStateRef.current,
-          });
-          break;
-        }
-
-        case 'SYNC_SNAPSHOT': {
-          if (typeof data.screenSharing === 'boolean') {
-            setRemoteScreenSharing(data.screenSharing);
-          }
-          if (data.mediaState) {
-            setRemoteMediaState({
-              micOn: data.mediaState.micOn !== false,
-              camOn: data.mediaState.camOn !== false,
-            });
-          }
-          if (data.pomo) {
-            if (data.pomo.mode) setPomoMode(data.pomo.mode);
-            if (data.pomo.state) setPomoState(data.pomo.state);
-            if (typeof data.pomo.timeRemaining === 'number') {
-              setPomoTimeRemaining(data.pomo.timeRemaining);
-            }
-          }
-          if (data.yt && data.yt.videoId) {
-            setYtState({ ...data.yt, updatedAt: Date.now() });
-            ytIncomingCallbackRef.current?.({
-              type: 'YT_SYNC',
-              action: 'LOAD',
-              videoId: data.yt.videoId,
-              time: data.yt.time || 0,
-              followAction: data.yt.action,
-            });
-          }
-          break;
-        }
-
-        default:
-          break;
-      }
-    },
-    [applyChatReactionLocally, sendData]
-  );
 
   const stopScreenShare = useCallback(async () => {
     if (!isScreenSharingRef.current) return;
@@ -620,10 +502,19 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
   );
 
   const cleanupConnection = useCallback(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
+    if (discoveryTimerRef.current) {
+      clearInterval(discoveryTimerRef.current);
+      discoveryTimerRef.current = null;
     }
+    pendingConnsRef.current.forEach((c) => {
+      try {
+        c.close();
+      } catch {
+        // ignore
+      }
+    });
+    pendingConnsRef.current.clear();
+
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => {
         t.onended = null;
@@ -653,6 +544,7 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       }
       callRef.current = null;
     }
+    pendingIncomingCallRef.current = null;
     if (peerRef.current) {
       try {
         peerRef.current.destroy();
@@ -694,15 +586,396 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     setReconnectTick((t) => t + 1);
   }, [cleanupConnection]);
 
-  // Main PeerJS + Media lifecycle with automatic Host/Guest election:
-  // 1. Always try to register `studysync-<ROOM>-host`.
-  // 2. If `unavailable-id` fires, someone else is already Host -> automatically become Guest and dial Host!
+  // Multi-slot P2P room discovery (slots 0..4):
+  // Avoids ghost-host deadlocks when refreshing or when both devices enter the same code simultaneously.
   useEffect(() => {
     const seq = ++sessionSeqRef.current;
     let isCancelled = false;
     const isStale = () => isCancelled || sessionSeqRef.current !== seq;
 
-    const hostPeerId = `studysync-${roomCode}-host`;
+    const slotPeerId = (slotIdx) => `studysync-${roomCode}-${slotIdx}`;
+
+    const handleDataMessage = (data, activeConn) => {
+      if (!data || typeof data !== 'object') return;
+
+      switch (data.type) {
+        case 'CHAT_MESSAGE': {
+          const incomingMsg = {
+            id: data.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            text: String(data.text || ''),
+            sender: 'Study Partner',
+            isSelf: false,
+            timestamp: data.timestamp || formatMessageTime(),
+            reactions: {},
+          };
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === incomingMsg.id)) return prev;
+            return [...prev, incomingMsg];
+          });
+          if (!isChatOpenRef.current) setUnreadCount((c) => c + 1);
+          break;
+        }
+        case 'CHAT_REACTION': {
+          if (data.messageId && data.emoji) {
+            applyChatReactionLocally(data.messageId, data.emoji, 'partner');
+          }
+          break;
+        }
+        case 'SCREEN_SHARE_STATUS': {
+          setRemoteScreenSharing(Boolean(data.active));
+          break;
+        }
+        case 'MEDIA_STATE': {
+          setRemoteMediaState({
+            micOn: data.micOn !== false,
+            camOn: data.camOn !== false,
+          });
+          break;
+        }
+        case 'YT_SYNC': {
+          setYtState((prev) => ({
+            videoId: data.videoId !== undefined ? data.videoId : prev.videoId,
+            action: data.action || prev.action,
+            time: typeof data.time === 'number' ? data.time : prev.time,
+            updatedAt: Date.now(),
+          }));
+          ytIncomingCallbackRef.current?.(data);
+          break;
+        }
+        case 'POMO_SYNC': {
+          if (data.mode === 'study' || data.mode === 'break') setPomoMode(data.mode);
+          if (data.state === 'running' || data.state === 'paused') setPomoState(data.state);
+          if (typeof data.timeRemaining === 'number' && data.timeRemaining >= 0) {
+            setPomoTimeRemaining(Math.floor(data.timeRemaining));
+          }
+          break;
+        }
+        case 'MEDIA_READY': {
+          // If we are the call initiator and haven't placed the media call yet, place it now
+          const peer = peerRef.current;
+          const stream = activeStreamRef.current || webcamStreamRef.current;
+          if (
+            peer &&
+            !peer.destroyed &&
+            activeConn?.open &&
+            stream &&
+            !callRef.current &&
+            peer.id > activeConn.peer
+          ) {
+            const call = peer.call(activeConn.peer, stream);
+            setupMediaCall(call);
+          }
+          break;
+        }
+        case 'SYNC_SNAPSHOT_REQUEST': {
+          if (activeConn?.open) {
+            activeConn.send({
+              type: 'SYNC_SNAPSHOT',
+              screenSharing: isScreenSharingRef.current,
+              mediaState: {
+                micOn: isMicOnRef.current,
+                camOn: isCameraOnRef.current,
+              },
+              pomo: pomoRef.current,
+              yt: ytStateRef.current,
+            });
+          }
+          break;
+        }
+        case 'SYNC_SNAPSHOT': {
+          if (typeof data.screenSharing === 'boolean') {
+            setRemoteScreenSharing(data.screenSharing);
+          }
+          if (data.mediaState) {
+            setRemoteMediaState({
+              micOn: data.mediaState.micOn !== false,
+              camOn: data.mediaState.camOn !== false,
+            });
+          }
+          if (data.pomo) {
+            if (data.pomo.mode) setPomoMode(data.pomo.mode);
+            if (data.pomo.state) setPomoState(data.pomo.state);
+            if (typeof data.pomo.timeRemaining === 'number') {
+              setPomoTimeRemaining(data.pomo.timeRemaining);
+            }
+          }
+          if (data.yt && data.yt.videoId) {
+            setYtState({ ...data.yt, updatedAt: Date.now() });
+            ytIncomingCallbackRef.current?.({
+              type: 'YT_SYNC',
+              action: 'LOAD',
+              videoId: data.yt.videoId,
+              time: data.yt.time || 0,
+              followAction: data.yt.action,
+            });
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    };
+
+    function setupMediaCall(call) {
+      if (!call) return;
+      if (callRef.current && callRef.current !== call) {
+        try {
+          callRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      callRef.current = call;
+
+      call.on('stream', (incomingStream) => {
+        if (isStale()) return;
+        setRemoteStream(incomingStream);
+      });
+
+      call.on('close', () => {
+        if (isStale()) return;
+        if (callRef.current === call) {
+          callRef.current = null;
+          setRemoteStream(null);
+        }
+      });
+
+      call.on('error', (err) => {
+        console.warn('MediaConnection error:', err);
+      });
+    }
+
+    function maybeInitiateCall(conn) {
+      const peer = peerRef.current;
+      const stream = activeStreamRef.current || webcamStreamRef.current;
+      if (!peer || peer.destroyed || !conn?.open || !stream || callRef.current) return;
+
+      // Deterministic tie-breaker: lexicographically larger peer ID places the media call
+      if (peer.id > conn.peer) {
+        const call = peer.call(conn.peer, stream);
+        setupMediaCall(call);
+      } else {
+        conn.send({ type: 'MEDIA_READY' });
+      }
+    }
+
+    function attachConnection(conn, isOutgoing) {
+      if (!conn || isStale()) return;
+      pendingConnsRef.current.add(conn);
+
+      conn.on('open', () => {
+        pendingConnsRef.current.delete(conn);
+        if (isStale()) {
+          conn.close();
+          return;
+        }
+
+        const myId = peerRef.current?.id || '';
+        const existing = dataConnRef.current;
+
+        // Deterministic tie-breaker when both peers probe at the exact same instant:
+        // The connection initiated by the lexicographically larger peer ID is canonical.
+        if (existing && existing !== conn && existing.open) {
+          const newIsCanonical = isOutgoing ? myId > conn.peer : conn.peer > myId;
+          if (!newIsCanonical) {
+            conn.close();
+            return;
+          }
+          try {
+            existing.close();
+          } catch {
+            // ignore
+          }
+        }
+
+        dataConnRef.current = conn;
+
+        // Close all other pending discovery attempts
+        pendingConnsRef.current.forEach((pending) => {
+          if (pending !== conn) {
+            try {
+              pending.close();
+            } catch {
+              // ignore
+            }
+          }
+        });
+        pendingConnsRef.current.clear();
+
+        if (discoveryTimerRef.current) {
+          clearInterval(discoveryTimerRef.current);
+          discoveryTimerRef.current = null;
+        }
+
+        setConnectionStatus('connected');
+        setStatusMessage('Connected P2P');
+        setErrorMessage(null);
+
+        conn.send({ type: 'SYNC_SNAPSHOT_REQUEST' });
+        conn.send({
+          type: 'MEDIA_STATE',
+          micOn: isMicOnRef.current,
+          camOn: isCameraOnRef.current,
+        });
+        if (isScreenSharingRef.current) {
+          conn.send({ type: 'SCREEN_SHARE_STATUS', active: true });
+        }
+
+        maybeInitiateCall(conn);
+      });
+
+      conn.on('data', (payload) => {
+        if (isStale()) return;
+        handleDataMessage(payload, conn);
+      });
+
+      conn.on('close', () => {
+        pendingConnsRef.current.delete(conn);
+        if (isStale()) return;
+        if (dataConnRef.current === conn) {
+          dataConnRef.current = null;
+          setRemoteStream(null);
+          setRemoteScreenSharing(false);
+          setConnectionStatus('waiting');
+          setStatusMessage('Partner disconnected. Waiting for reconnect...');
+          startDiscoveryLoop();
+        }
+      });
+
+      conn.on('error', () => {
+        pendingConnsRef.current.delete(conn);
+      });
+    }
+
+    let currentSlot = 0;
+
+    function probeAllSlots() {
+      const peer = peerRef.current;
+      if (isStale() || !peer || peer.destroyed || peer.disconnected || dataConnRef.current?.open) {
+        return;
+      }
+
+      for (let i = 0; i < MAX_SLOTS; i += 1) {
+        const targetId = slotPeerId(i);
+        if (targetId === peer.id) continue;
+
+        // Skip if we already have an open/connecting pending attempt to this exact target
+        const alreadyDialing = Array.from(pendingConnsRef.current).some(
+          (c) => c.peer === targetId
+        );
+        if (alreadyDialing) continue;
+
+        try {
+          const conn = peer.connect(targetId, { reliable: true });
+          attachConnection(conn, true);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    function startDiscoveryLoop() {
+      if (discoveryTimerRef.current) clearInterval(discoveryTimerRef.current);
+      probeAllSlots();
+      discoveryTimerRef.current = setInterval(() => {
+        if (isStale() || dataConnRef.current?.open) {
+          clearInterval(discoveryTimerRef.current);
+          discoveryTimerRef.current = null;
+          return;
+        }
+        // Clear stale unresolved pending conns before next probe wave
+        pendingConnsRef.current.forEach((c) => {
+          if (!c.open) {
+            try {
+              c.close();
+            } catch {
+              // ignore
+            }
+          }
+        });
+        pendingConnsRef.current.clear();
+        probeAllSlots();
+      }, 3000);
+    }
+
+    function claimSlot(slotIdx) {
+      if (isStale()) return;
+      currentSlot = slotIdx;
+
+      const peerId =
+        slotIdx < MAX_SLOTS
+          ? slotPeerId(slotIdx)
+          : `studysync-${roomCode}-g-${Math.random().toString(36).slice(2, 6)}`;
+
+      setRole(slotIdx === 0 ? 'host' : 'guest');
+      setStatusMessage(`Connecting to room ${roomCode}...`);
+
+      const peer = new Peer(peerId, PEER_OPTIONS);
+      peerRef.current = peer;
+
+      peer.on('open', () => {
+        if (isStale()) return;
+        setConnectionStatus('waiting');
+        setStatusMessage(`Room ${roomCode} ready — waiting for partner`);
+        setErrorMessage(null);
+        startDiscoveryLoop();
+      });
+
+      peer.on('connection', (incomingConn) => {
+        if (isStale()) return;
+        attachConnection(incomingConn, false);
+      });
+
+      peer.on('call', (incomingCall) => {
+        if (isStale()) return;
+        const stream = activeStreamRef.current || webcamStreamRef.current;
+        if (!stream) {
+          pendingIncomingCallRef.current = incomingCall;
+          return;
+        }
+        incomingCall.answer(stream);
+        setupMediaCall(incomingCall);
+      });
+
+      peer.on('disconnected', () => {
+        if (isStale() || peer.destroyed) return;
+        if (!dataConnRef.current?.open) {
+          setConnectionStatus('reconnecting');
+          setStatusMessage('Signaling reconnecting...');
+        }
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
+      });
+
+      peer.on('error', (err) => {
+        if (isStale()) return;
+
+        // Slot already claimed (either live partner or stale ghost) -> immediately try next slot
+        if (err?.type === 'unavailable-id') {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          claimSlot(currentSlot + 1);
+          return;
+        }
+
+        // `peer-unavailable` is normal during slot probing for empty slots — ignore silently
+        if (err?.type === 'peer-unavailable') {
+          return;
+        }
+
+        console.warn('PeerJS error:', err?.type, err);
+        if (!dataConnRef.current?.open) {
+          setConnectionStatus('error');
+          setErrorMessage(err?.message || 'Network error. Tap Reconnect.');
+        }
+      });
+    }
 
     async function acquireLocalMedia() {
       if (webcamStreamRef.current) return webcamStreamRef.current;
@@ -754,174 +1027,13 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       }
     }
 
-    function setupDataConnection(conn) {
-      if (dataConnRef.current && dataConnRef.current !== conn) {
-        try {
-          dataConnRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
-      dataConnRef.current = conn;
-
-      conn.on('open', () => {
-        if (isStale()) return;
-        setConnectionStatus('connected');
-        setStatusMessage('Connected P2P');
-        setErrorMessage(null);
-        conn.send({ type: 'SYNC_SNAPSHOT_REQUEST' });
-        conn.send({
-          type: 'MEDIA_STATE',
-          micOn: isMicOnRef.current,
-          camOn: isCameraOnRef.current,
-        });
-        if (isScreenSharingRef.current) {
-          conn.send({ type: 'SCREEN_SHARE_STATUS', active: true });
-        }
-      });
-
-      conn.on('data', (payload) => {
-        if (isStale()) return;
-        handleDataMessage(payload);
-      });
-
-      conn.on('close', () => {
-        if (isStale()) return;
-        setRemoteStream(null);
-        setRemoteScreenSharing(false);
-        setConnectionStatus('waiting');
-        setStatusMessage('Partner disconnected. Waiting for reconnect...');
-      });
-
-      conn.on('error', (err) => {
-        console.warn('DataConnection error:', err);
-      });
-    }
-
-    function setupMediaCall(call) {
-      if (callRef.current && callRef.current !== call) {
-        try {
-          callRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
-      callRef.current = call;
-
-      call.on('stream', (incomingStream) => {
-        if (isStale()) return;
-        setRemoteStream(incomingStream);
-      });
-
-      call.on('close', () => {
-        if (isStale()) return;
-        setRemoteStream(null);
-      });
-
-      call.on('error', (err) => {
-        console.warn('MediaConnection error:', err);
-      });
-    }
-
-    function dialHost(peer) {
-      if (isStale() || peer.destroyed) return;
-      setConnectionStatus('connecting');
-      setStatusMessage(`Connecting to room ${roomCode}...`);
-
-      const conn = peer.connect(hostPeerId, { reliable: true });
-      setupDataConnection(conn);
-
-      if (activeStreamRef.current) {
-        const call = peer.call(hostPeerId, activeStreamRef.current);
-        setupMediaCall(call);
-      }
-    }
-
-    function startPeer(asGuest = false) {
-      if (isStale()) return;
-
-      const peerId = asGuest
-        ? `studysync-${roomCode}-guest-${Math.random().toString(36).slice(2, 7)}`
-        : hostPeerId;
-
-      setRole(asGuest ? 'guest' : 'host');
-      setStatusMessage(asGuest ? `Joining room ${roomCode}...` : `Opening room ${roomCode}...`);
-
-      const peer = new Peer(peerId, PEER_OPTIONS);
-      peerRef.current = peer;
-
-      peer.on('open', () => {
-        if (isStale()) return;
-        if (!asGuest) {
-          setConnectionStatus('waiting');
-          setStatusMessage(`Room ${roomCode} ready — waiting for partner`);
-        } else {
-          dialHost(peer);
-        }
-      });
-
-      peer.on('connection', (conn) => {
-        if (isStale()) return;
-        setupDataConnection(conn);
-      });
-
-      peer.on('call', (incomingCall) => {
-        if (isStale()) return;
-        incomingCall.answer(activeStreamRef.current || webcamStreamRef.current);
-        setupMediaCall(incomingCall);
-      });
-
-      peer.on('disconnected', () => {
-        if (isStale() || peer.destroyed) return;
-        setConnectionStatus('reconnecting');
-        setStatusMessage('Signaling disconnected, reconnecting...');
-        try {
-          peer.reconnect();
-        } catch {
-          // ignore
-        }
-      });
-
-      peer.on('error', (err) => {
-        if (isStale()) return;
-        console.warn('PeerJS error:', err?.type, err);
-
-        // Host ID already taken -> automatically switch to Guest and dial Host!
-        if (err?.type === 'unavailable-id' && !asGuest) {
-          try {
-            peer.destroy();
-          } catch {
-            // ignore
-          }
-          startPeer(true);
-          return;
-        }
-
-        if (err?.type === 'peer-unavailable' && asGuest) {
-          setConnectionStatus('waiting');
-          setStatusMessage(`Waiting for host in room ${roomCode}...`);
-          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-          retryTimerRef.current = setTimeout(() => {
-            if (!isStale() && !dataConnRef.current?.open) {
-              dialHost(peer);
-            }
-          }, 2500);
-          return;
-        }
-
-        setConnectionStatus('error');
-        setErrorMessage(err?.message || 'Connection error. Tap Reconnect.');
-      });
-    }
-
     async function init() {
       setConnectionStatus('initializing');
-      setStatusMessage('Preparing camera & microphone...');
+      setStatusMessage(`Joining room ${roomCode}...`);
       setErrorMessage(null);
 
-      // Start signaling and media in parallel so DataChannel connects fast
       const mediaPromise = acquireLocalMedia();
-      startPeer(false);
+      claimSlot(0);
 
       const stream = await mediaPromise;
       if (isStale()) {
@@ -936,20 +1048,35 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       activeStreamRef.current = stream;
       setLocalStream(stream);
 
-      // If DataChannel already opened as Guest before media finished, place the media call now
-      if (peerRef.current && !peerRef.current.destroyed && dataConnRef.current?.open && !callRef.current) {
-        const call = peerRef.current.call(hostPeerId, stream);
-        setupMediaCall(call);
+      if (pendingIncomingCallRef.current) {
+        const pendingCall = pendingIncomingCallRef.current;
+        pendingIncomingCallRef.current = null;
+        pendingCall.answer(stream);
+        setupMediaCall(pendingCall);
+      }
+
+      if (dataConnRef.current?.open) {
+        maybeInitiateCall(dataConnRef.current);
       }
     }
+
+    const handleBeforeUnload = () => {
+      try {
+        peerRef.current?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     init();
 
     return () => {
       isCancelled = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       cleanupConnection();
     };
-  }, [roomCode, reconnectTick, cleanupConnection, handleDataMessage]);
+  }, [roomCode, reconnectTick, cleanupConnection, applyChatReactionLocally]);
 
   useEffect(() => {
     return () => {
