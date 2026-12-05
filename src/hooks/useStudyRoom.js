@@ -87,7 +87,7 @@ function createSilentAudioTrack() {
           osc.stop();
           ctx.close();
         } catch {
-          // Ignore cleanup errors
+          // ignore
         }
       };
     }
@@ -109,9 +109,7 @@ function createBlankVideoTrack() {
     }
     const stream = canvas.captureStream(1);
     const track = stream.getVideoTracks()[0];
-    if (track) {
-      track.enabled = false;
-    }
+    if (track) track.enabled = false;
     return track || null;
   } catch {
     return null;
@@ -145,40 +143,32 @@ function playChime() {
       ctx.close().catch(() => {});
     }, 1200);
   } catch {
-    // Ignore audio context restriction
+    // ignore
   }
 }
 
 export function useStudyRoom({ isChatOpen = false } = {}) {
   const initialRoom = getRoomCodeFromUrl();
   const initialCode = initialRoom || generateRoomCode();
-  const initialRole = initialRoom
-    ? sessionStorage.getItem(`studysync_role_${initialCode}`) === 'host'
-      ? 'host'
-      : 'guest'
-    : 'host';
 
-  // Ensure URL always reflects the active room code on initial load
   useEffect(() => {
     if (!initialRoom && typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       url.searchParams.set('room', initialCode);
       window.history.replaceState({}, '', url.toString());
-      sessionStorage.setItem(`studysync_role_${initialCode}`, 'host');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const [roomCode, setRoomCode] = useState(initialCode);
-  const [role, setRole] = useState(initialRole);
+  const [role, setRole] = useState('host');
+  const [reconnectTick, setReconnectTick] = useState(0);
   const [isMobile, setIsMobile] = useState(() => detectMobileDevice());
 
-  // Connection state: 'initializing' | 'waiting' | 'connecting' | 'connected' | 'reconnecting' | 'error'
   const [connectionStatus, setConnectionStatus] = useState('initializing');
-  const [statusMessage, setStatusMessage] = useState('Setting up camera & mic...');
+  const [statusMessage, setStatusMessage] = useState('Connecting...');
   const [errorMessage, setErrorMessage] = useState(null);
 
-  // Media streams & controls
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
   const [isMicOn, setIsMicOn] = useState(true);
@@ -188,16 +178,13 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
   const [remoteMediaState, setRemoteMediaState] = useState({ micOn: true, camOn: true });
   const [mediaWarning, setMediaWarning] = useState(null);
 
-  // Chat state
   const [messages, setMessages] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
 
-  // Synced Pomodoro state
-  const [pomoMode, setPomoMode] = useState('study'); // 'study' | 'break'
-  const [pomoState, setPomoState] = useState('paused'); // 'running' | 'paused'
+  const [pomoMode, setPomoMode] = useState('study');
+  const [pomoState, setPomoState] = useState('paused');
   const [pomoTimeRemaining, setPomoTimeRemaining] = useState(POMO_STUDY_SECONDS);
 
-  // Synced YouTube state (kept at room level so switching tabs doesn't lose video)
   const [ytState, setYtState] = useState({
     videoId: '',
     action: 'PAUSE',
@@ -205,7 +192,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     updatedAt: 0,
   });
 
-  // Refs for stable callbacks without stale closures
   const peerRef = useRef(null);
   const dataConnRef = useRef(null);
   const callRef = useRef(null);
@@ -237,9 +223,7 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
 
   useEffect(() => {
     isChatOpenRef.current = isChatOpen;
-    if (isChatOpen) {
-      setUnreadCount(0);
-    }
+    if (isChatOpen) setUnreadCount(0);
   }, [isChatOpen]);
 
   useEffect(() => {
@@ -250,7 +234,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     ytStateRef.current = ytState;
   }, [ytState]);
 
-  // Keep mobile check accurate on resize/orientation change
   useEffect(() => {
     const onResize = () => setIsMobile(detectMobileDevice());
     window.addEventListener('resize', onResize);
@@ -354,12 +337,8 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
         }
 
         case 'POMO_SYNC': {
-          if (data.mode === 'study' || data.mode === 'break') {
-            setPomoMode(data.mode);
-          }
-          if (data.state === 'running' || data.state === 'paused') {
-            setPomoState(data.state);
-          }
+          if (data.mode === 'study' || data.mode === 'break') setPomoMode(data.mode);
+          if (data.state === 'running' || data.state === 'paused') setPomoState(data.state);
           if (typeof data.timeRemaining === 'number' && data.timeRemaining >= 0) {
             setPomoTimeRemaining(Math.floor(data.timeRemaining));
           }
@@ -446,7 +425,7 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
         try {
           await videoSender.replaceTrack(webcamVideoTrack);
         } catch (err) {
-          console.warn('Failed to revert video sender to webcam track:', err);
+          console.warn('Failed to revert video sender:', err);
         }
       }
     }
@@ -460,9 +439,7 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
   }, [sendData]);
 
   const startScreenShare = useCallback(async () => {
-    if (isMobile || typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
-      return;
-    }
+    if (isMobile || typeof navigator.mediaDevices?.getDisplayMedia !== 'function') return;
     if (isScreenSharingRef.current) {
       await stopScreenShare();
       return;
@@ -481,7 +458,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       isScreenSharingRef.current = true;
       setIsScreenSharing(true);
 
-      // Cleanly revert back to webcam when user stops sharing from browser Chrome bar
       screenTrack.onended = () => {
         stopScreenShare();
       };
@@ -514,9 +490,7 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
   }, [isMobile, sendData, stopScreenShare]);
 
   const toggleScreenShare = useCallback(() => {
-    if (isScreenSharingRef.current) {
-      return stopScreenShare();
-    }
+    if (isScreenSharingRef.current) return stopScreenShare();
     return startScreenShare();
   }, [startScreenShare, stopScreenShare]);
 
@@ -525,19 +499,14 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     isMicOnRef.current = next;
     setIsMicOn(next);
 
-    const tracks = [
+    [
       ...(webcamStreamRef.current?.getAudioTracks() || []),
       ...(activeStreamRef.current?.getAudioTracks() || []),
-    ];
-    tracks.forEach((t) => {
+    ].forEach((t) => {
       t.enabled = next;
     });
 
-    sendData({
-      type: 'MEDIA_STATE',
-      micOn: next,
-      camOn: isCameraOnRef.current,
-    });
+    sendData({ type: 'MEDIA_STATE', micOn: next, camOn: isCameraOnRef.current });
   }, [sendData]);
 
   const toggleCamera = useCallback(() => {
@@ -550,14 +519,9 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       webcamTrack.enabled = next;
     }
 
-    sendData({
-      type: 'MEDIA_STATE',
-      micOn: isMicOnRef.current,
-      camOn: next,
-    });
+    sendData({ type: 'MEDIA_STATE', micOn: isMicOnRef.current, camOn: next });
   }, [sendData]);
 
-  // Chat actions
   const sendChatMessage = useCallback(
     (rawText) => {
       const text = rawText.trim();
@@ -586,17 +550,11 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
   const toggleChatReaction = useCallback(
     (messageId, emoji) => {
       applyChatReactionLocally(messageId, emoji, 'self');
-      sendData({
-        type: 'CHAT_REACTION',
-        messageId,
-        emoji,
-        sender: 'partner',
-      });
+      sendData({ type: 'CHAT_REACTION', messageId, emoji, sender: 'partner' });
     },
     [applyChatReactionLocally, sendData]
   );
 
-  // YouTube sync emitter
   const sendYouTubeSync = useCallback(
     (action, time = 0, videoId) => {
       setYtState((prev) => ({
@@ -615,7 +573,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     [sendData]
   );
 
-  // Pomodoro tick + sync actions
   useEffect(() => {
     if (pomoState !== 'running') return undefined;
     const timer = setInterval(() => {
@@ -662,7 +619,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     [sendData]
   );
 
-  // Room switching helpers
   const cleanupConnection = useCallback(() => {
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
@@ -714,12 +670,11 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       const cleaned = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (cleaned.length < 4) return;
       cleanupConnection();
-      sessionStorage.removeItem(`studysync_role_${cleaned}`);
       const url = new URL(window.location.href);
       url.searchParams.set('room', cleaned);
       window.history.replaceState({}, '', url.toString());
-      setRole('guest');
       setRoomCode(cleaned);
+      setReconnectTick((t) => t + 1);
     },
     [cleanupConnection]
   );
@@ -727,34 +682,33 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
   const createNewRoom = useCallback(() => {
     const newCode = generateRoomCode();
     cleanupConnection();
-    sessionStorage.setItem(`studysync_role_${newCode}`, 'host');
     const url = new URL(window.location.href);
     url.searchParams.set('room', newCode);
     window.history.replaceState({}, '', url.toString());
-    setRole('host');
     setRoomCode(newCode);
+    setReconnectTick((t) => t + 1);
   }, [cleanupConnection]);
 
-  const switchToHost = useCallback(() => {
+  const reconnectRoom = useCallback(() => {
     cleanupConnection();
-    sessionStorage.setItem(`studysync_role_${roomCode}`, 'host');
-    setRole('host');
-  }, [cleanupConnection, roomCode]);
+    setReconnectTick((t) => t + 1);
+  }, [cleanupConnection]);
 
-  // Main PeerJS + getUserMedia lifecycle
+  // Main PeerJS + Media lifecycle with automatic Host/Guest election:
+  // 1. Always try to register `studysync-<ROOM>-host`.
+  // 2. If `unavailable-id` fires, someone else is already Host -> automatically become Guest and dial Host!
   useEffect(() => {
     const seq = ++sessionSeqRef.current;
     let isCancelled = false;
-
     const isStale = () => isCancelled || sessionSeqRef.current !== seq;
 
+    const hostPeerId = `studysync-${roomCode}-host`;
+
     async function acquireLocalMedia() {
-      if (webcamStreamRef.current) {
-        return webcamStreamRef.current;
-      }
+      if (webcamStreamRef.current) return webcamStreamRef.current;
 
       if (!navigator.mediaDevices?.getUserMedia) {
-        setMediaWarning('Camera/mic API unavailable (HTTPS required on mobile). Joined in receive-only mode.');
+        setMediaWarning('Camera/mic unavailable (HTTPS required). Joined in watch/chat mode.');
         const fallback = new MediaStream();
         const blankVideo = createBlankVideoTrack();
         const silentAudio = createSilentAudioTrack();
@@ -767,23 +721,14 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
 
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: 'user',
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         setMediaWarning(null);
         setIsMicOn(true);
         setIsCameraOn(true);
         return stream;
       } catch {
-        // Fallback 1: Try audio-only + blank canvas video track
         try {
           const audioStream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true },
@@ -796,13 +741,12 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
           setIsCameraOn(false);
           return audioStream;
         } catch {
-          // Fallback 2: Receive-only synthetic stream so WebRTC DataChannel & remote screen still connect
           const fallback = new MediaStream();
           const blankVideo = createBlankVideoTrack();
           const silentAudio = createSilentAudioTrack();
           if (blankVideo) fallback.addTrack(blankVideo);
           if (silentAudio) fallback.addTrack(silentAudio);
-          setMediaWarning('Camera & mic blocked — joined in watch/listen mode.');
+          setMediaWarning('Camera & mic blocked — joined in watch/chat mode.');
           setIsMicOn(false);
           setIsCameraOn(false);
           return fallback;
@@ -846,11 +790,7 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
         setRemoteStream(null);
         setRemoteScreenSharing(false);
         setConnectionStatus('waiting');
-        setStatusMessage(
-          role === 'host'
-            ? 'Partner disconnected. Waiting for reconnect...'
-            : 'Host disconnected. Trying to reconnect...'
-        );
+        setStatusMessage('Partner disconnected. Waiting for reconnect...');
       });
 
       conn.on('error', (err) => {
@@ -883,10 +823,10 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       });
     }
 
-    function dialHost(peer, hostPeerId) {
+    function dialHost(peer) {
       if (isStale() || peer.destroyed) return;
       setConnectionStatus('connecting');
-      setStatusMessage(`Dialing room ${roomCode}...`);
+      setStatusMessage(`Connecting to room ${roomCode}...`);
 
       const conn = peer.connect(hostPeerId, { reliable: true });
       setupDataConnection(conn);
@@ -897,41 +837,26 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       }
     }
 
-    async function init() {
-      setConnectionStatus('initializing');
-      setStatusMessage('Preparing camera & microphone...');
-      setErrorMessage(null);
+    function startPeer(asGuest = false) {
+      if (isStale()) return;
 
-      const stream = await acquireLocalMedia();
-      if (isStale()) {
-        stream.getTracks().forEach((t) => {
-          t._cleanupCtx?.();
-          t.stop();
-        });
-        return;
-      }
+      const peerId = asGuest
+        ? `studysync-${roomCode}-guest-${Math.random().toString(36).slice(2, 7)}`
+        : hostPeerId;
 
-      webcamStreamRef.current = stream;
-      activeStreamRef.current = stream;
-      setLocalStream(stream);
+      setRole(asGuest ? 'guest' : 'host');
+      setStatusMessage(asGuest ? `Joining room ${roomCode}...` : `Opening room ${roomCode}...`);
 
-      const hostPeerId = `studysync-${roomCode}-host`;
-      const myPeerId =
-        role === 'host'
-          ? hostPeerId
-          : `studysync-${roomCode}-guest-${Math.random().toString(36).slice(2, 6)}`;
-
-      setStatusMessage('Connecting to PeerJS signaling...');
-      const peer = new Peer(myPeerId, PEER_OPTIONS);
+      const peer = new Peer(peerId, PEER_OPTIONS);
       peerRef.current = peer;
 
       peer.on('open', () => {
         if (isStale()) return;
-        if (role === 'host') {
+        if (!asGuest) {
           setConnectionStatus('waiting');
           setStatusMessage(`Room ${roomCode} ready — waiting for partner`);
         } else {
-          dialHost(peer, hostPeerId);
+          dialHost(peer);
         }
       });
 
@@ -961,29 +886,61 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
         if (isStale()) return;
         console.warn('PeerJS error:', err?.type, err);
 
-        if (err?.type === 'peer-unavailable' && role === 'guest') {
+        // Host ID already taken -> automatically switch to Guest and dial Host!
+        if (err?.type === 'unavailable-id' && !asGuest) {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          startPeer(true);
+          return;
+        }
+
+        if (err?.type === 'peer-unavailable' && asGuest) {
           setConnectionStatus('waiting');
           setStatusMessage(`Waiting for host in room ${roomCode}...`);
           if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
           retryTimerRef.current = setTimeout(() => {
             if (!isStale() && !dataConnRef.current?.open) {
-              dialHost(peer, hostPeerId);
+              dialHost(peer);
             }
-          }, 3000);
-          return;
-        }
-
-        if (err?.type === 'unavailable-id' && role === 'host') {
-          setConnectionStatus('error');
-          setErrorMessage(
-            `Room ${roomCode} already has an active host session. Create a new room or join as guest.`
-          );
+          }, 2500);
           return;
         }
 
         setConnectionStatus('error');
-        setErrorMessage(err?.message || 'PeerJS connection error occurred.');
+        setErrorMessage(err?.message || 'Connection error. Tap Reconnect.');
       });
+    }
+
+    async function init() {
+      setConnectionStatus('initializing');
+      setStatusMessage('Preparing camera & microphone...');
+      setErrorMessage(null);
+
+      // Start signaling and media in parallel so DataChannel connects fast
+      const mediaPromise = acquireLocalMedia();
+      startPeer(false);
+
+      const stream = await mediaPromise;
+      if (isStale()) {
+        stream.getTracks().forEach((t) => {
+          t._cleanupCtx?.();
+          t.stop();
+        });
+        return;
+      }
+
+      webcamStreamRef.current = stream;
+      activeStreamRef.current = stream;
+      setLocalStream(stream);
+
+      // If DataChannel already opened as Guest before media finished, place the media call now
+      if (peerRef.current && !peerRef.current.destroyed && dataConnRef.current?.open && !callRef.current) {
+        const call = peerRef.current.call(hostPeerId, stream);
+        setupMediaCall(call);
+      }
     }
 
     init();
@@ -992,9 +949,8 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
       isCancelled = true;
       cleanupConnection();
     };
-  }, [roomCode, role, cleanupConnection, handleDataMessage]);
+  }, [roomCode, reconnectTick, cleanupConnection, handleDataMessage]);
 
-  // Final unmount cleanup for local media tracks
   useEffect(() => {
     return () => {
       webcamStreamRef.current?.getTracks().forEach((t) => {
@@ -1037,6 +993,6 @@ export function useStudyRoom({ isChatOpen = false } = {}) {
     resetPomodoro,
     joinRoom,
     createNewRoom,
-    switchToHost,
+    reconnectRoom,
   };
 }

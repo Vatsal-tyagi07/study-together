@@ -119,7 +119,7 @@ export default function App() {
     resetPomodoro,
     joinRoom,
     createNewRoom,
-    switchToHost,
+    reconnectRoom,
   } = useStudyRoom({ isChatOpen });
 
   // UI states
@@ -402,13 +402,13 @@ export default function App() {
           <span className={errorMessage ? 'text-rose-300' : 'text-amber-300'}>
             {errorMessage || mediaWarning}
           </span>
-          {role === 'guest' && !isConnected && (
+          {!isConnected && (
             <button
               type="button"
-              onClick={switchToHost}
+              onClick={reconnectRoom}
               className="underline text-cyan-300 hover:text-cyan-200 font-medium"
             >
-              Host room {roomCode} instead
+              Reconnect
             </button>
           )}
         </div>
@@ -538,13 +538,13 @@ export default function App() {
                     </button>
                   </div>
 
-                  {role === 'guest' && (
+                  {!isConnected && (
                     <button
                       type="button"
-                      onClick={switchToHost}
+                      onClick={reconnectRoom}
                       className="mt-4 min-h-[44px] px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition-colors"
                     >
-                      Host this room instead
+                      Reconnect
                     </button>
                   )}
                 </div>
